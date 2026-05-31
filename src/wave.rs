@@ -1,7 +1,7 @@
 
 use std::process::ExitCode;
 use std::time::Duration;
-use meivm2::{read_persist, vm_write, write_persist, SimulationVM};
+use meivm2::{PersistValue, SimulationVM, read_persist, vm_write, write_persist};
 use std::sync::mpsc;
 
 fn parse_command(sim_vm: &mut SimulationVM, user_id: &mut u64, run_all: &mut bool, message: &str) -> Option<()> {
@@ -26,10 +26,14 @@ fn parse_command(sim_vm: &mut SimulationVM, user_id: &mut u64, run_all: &mut boo
             sim_vm.user_run(*user_id);
         } "load" => {
             match std::fs::read("wave.state") {
-                Ok(buf) => match read_persist::<SimulationVM>(&buf) {
+                Ok(buf) => match PersistValue::load_from_buffer(&buf) {
                     Ok(vm) => {
-                        *sim_vm = vm;
-                        eprintln!("load tested successfully");
+                        if let Some(vm) = SimulationVM::load_from_persist(vm) {
+                            *sim_vm = vm;
+                            eprintln!("load tested successfully");
+                        } else {
+                            eprintln!("invalid state data");
+                        }
                     }
                     Err(e) => {
                         eprintln!("load parse error: {e:?}");

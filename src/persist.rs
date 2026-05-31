@@ -1,12 +1,25 @@
 
+use core::f32;
 use std::io::Write;
-use std::fmt::Display;
+use std::fmt::{Display, Debug};
 
 use serde::de::{EnumAccess, MapAccess, SeqAccess, VariantAccess};
 use serde::forward_to_deserialize_any;
 use serde::ser::Error;
 use serde::{
-    de::Deserializer, ser::{SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer}, Deserialize, Serialize
+    de::Deserializer,
+    ser::{
+        SerializeMap,
+        SerializeSeq,
+        SerializeStruct,
+        SerializeStructVariant,
+        SerializeTuple,
+        SerializeTupleStruct,
+        SerializeTupleVariant,
+        Serializer
+    },
+    Deserialize,
+    Serialize
 };
 
 #[derive(Debug)]
@@ -212,6 +225,186 @@ pub enum PersistKind {
     Float64(f64),
     Bool(bool),
     None,
+}
+
+#[derive(Clone)]
+pub enum PersistValue {
+    Int(i64),
+    IntW(i128),
+    Bytes(Vec<u8>),
+    String(String),
+    Sequence(Vec<PersistValue>),
+    Map(Vec<(PersistValue, PersistValue)>),
+    Meh,
+    Float32(f32),
+    Float64(f64),
+    Bool(bool),
+    None,
+}
+impl PersistValue {
+    pub fn as_u16(&self) -> Option<u16> {
+        match self {
+            Self::Int(v) => {
+                (*v).try_into().ok()
+            }
+            _ => None
+        }
+    }
+    pub fn as_u32(&self) -> Option<u32> {
+        match self {
+            Self::Int(v) => {
+                (*v).try_into().ok()
+            }
+            _ => None
+        }
+    }
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Int(v) => {
+                if *v < 0 { None }
+                else { Some(*v as u64) }
+            }
+            _ => None
+        }
+    }
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(v) => Some(*v),
+            _ => None
+        }
+    }
+    pub fn as_f32(&self) -> Option<f32> {
+        match self {
+            Self::Float32(f) => Some(*f),
+            Self::Float64(f) => Some((*f) as f32),
+            _ => None
+        }
+    }
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(v) => Some(*v),
+            _ => None
+        }
+    }
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(v) => {
+                Some(v.as_slice())
+            }
+            _ => None
+        }
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None
+        }
+    }
+
+    pub fn load_from_buffer<'b>(data: &'b [u8]) -> Result<Self, PersistError> {
+        let mut buf = UnpersistBuffer{buf: data, pos: 0};
+        Self::load_from_buffer_inner(&mut buf)
+    }
+    fn load_from_buffer_inner<'u, 'b>(buf: &'u mut UnpersistBuffer<'b>) -> Result<Self, PersistError> {
+        let kind = buf.read_kind()?;
+        Ok(match kind {
+            PersistKind::PosInt(v) => {
+                if v > i64::MAX as u64 {
+                    PersistValue::IntW(v as i128)
+                } else {
+                    PersistValue::Int(v as i64)
+                }
+            }
+            PersistKind::NegInt(v) => {
+                if v > (i64::MIN as u64) {
+                    PersistValue::IntW(-(v as i128))
+                } else {
+                    let n = v.wrapping_neg() as i64;
+                    PersistValue::Int(n)
+                }
+            }
+            PersistKind::Bytes(v) => {
+                let bytes = buf.read_bytes(v, PersistKind::Bytes(v))?.into();
+                PersistValue::Bytes(bytes)
+            }
+            PersistKind::String(v) => {
+                let bytes = buf.read_bytes(v, PersistKind::String(v))?;
+                let s = core::str::from_utf8(bytes)
+                    .map_err(|e| PersistError::custom(e))?;
+                PersistValue::String(String::from(s))
+            }
+            PersistKind::Sequence(length) => {
+                let mut seq_val = Vec::with_capacity(length);
+                for n in 0..length {
+                    let value = Self::load_from_buffer_inner(buf)?;
+                    seq_val.push(value);
+                }
+                PersistValue::Sequence(seq_val)
+            }
+            PersistKind::Map(length) => {
+                let mut map_val = Vec::with_capacity(length);
+                for n in 0..length {
+                    let key = Self::load_from_buffer_inner(buf)?;
+                    let value = Self::load_from_buffer_inner(buf)?;
+                    map_val.push((key, value));
+                }
+                PersistValue::Map(map_val)
+            }
+            PersistKind::Float32(v) => PersistValue::Float32(v),
+            PersistKind::Float64(v) => PersistValue::Float64(v),
+            PersistKind::Meh => PersistValue::Meh,
+            PersistKind::Bool(v) => PersistValue::Bool(v),
+            PersistKind::None => PersistValue::None,
+        })
+    }
+    pub fn deserialize_into<'de, T>(self) -> Result<T, PersistError> where T: ?Sized + Deserialize<'de> {
+        T::deserialize(self)
+    }
+}
+
+impl Debug for PersistValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Int(v) => Debug::fmt(v, f),
+            Self::IntW(v) => Debug::fmt(v, f),
+            Self::Bytes(arg0) => {
+                write!(f, "[")?;
+                for (n, v) in arg0.iter().enumerate() {
+                    if arg0.len() >= 16 {
+                        if (n % 8) == 0 {
+                            write!(f, "\n   ")?;
+                        }
+                    }
+                    write!(f, " ")?;
+                    Debug::fmt(v, f)?;
+                    write!(f, ",")?;
+                }
+                if arg0.len() >= 16 {
+                    writeln!(f)?;
+                }
+                write!(f, "]")
+            }
+            Self::String(arg0) => Debug::fmt(arg0, f),
+            Self::Sequence(arg0) => Debug::fmt(arg0, f),
+            Self::Map(arg0) => {
+                write!(f, "{{")?;
+                for (k, v) in arg0 {
+                    write!(f, "\n    ")?;
+                    Debug::fmt(k, f)?;
+                    write!(f, ": ")?;
+                    Debug::fmt(v, f)?;
+                    write!(f, ",")?;
+                }
+                write!(f, "\n}}")?;
+                Ok(())
+            }
+            Self::Meh => write!(f, "Meh"),
+            Self::Float32(arg0) => Debug::fmt(arg0, f),
+            Self::Float64(arg0) => Debug::fmt(arg0, f),
+            Self::Bool(arg0) => Debug::fmt(arg0, f),
+            Self::None => write!(f, "None"),
+        }
+    }
 }
 
 fn write_kind(buf: &mut Vec<u8>, kind: PersistKind) {
@@ -795,6 +988,274 @@ impl<'de: 's, 's, 't> Deserializer<'de> for UnpersistThing<'t, 'de> {
     fn deserialize_ignored_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
     where V: serde::de::Visitor<'de> {
         self.deserialize_any(visitor)
+    }
+}
+
+struct UnpersistValueSeq(std::vec::IntoIter<PersistValue>);
+
+impl<'de> SeqAccess<'de> for UnpersistValueSeq {
+    type Error = PersistError;
+
+    fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error>
+    where T: serde::de::DeserializeSeed<'de> {
+        if let Some(value) = self.0.next() {
+            Ok(Some(seed.deserialize(value)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.0.len())
+    }
+}
+struct UnpersistValueMap(std::vec::IntoIter<(PersistValue, PersistValue)>, Option<PersistValue>);
+
+impl<'de> MapAccess<'de> for UnpersistValueMap {
+    type Error = PersistError;
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.0.len())
+    }
+
+    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+    where K: serde::de::DeserializeSeed<'de> {
+        match self {
+            UnpersistValueMap(_, Some(_)) => Err(PersistError::NextMapKeyCalledWithoutValue),
+            UnpersistValueMap(iter, None) => {
+                Ok(if let Some((key, value)) = iter.next() {
+                    self.1 = Some(value);
+                    Some(seed.deserialize(key)?)
+                } else { None })
+            }
+        }
+    }
+
+    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+    where V: serde::de::DeserializeSeed<'de> {
+        seed.deserialize(self.1.take()
+            .ok_or_else(|| PersistError::NextMapValueCalledWithoutKey)?)
+    }
+}
+
+impl<'de> Deserializer<'de> for PersistValue {
+    type Error = PersistError;
+
+    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where V: serde::de::Visitor<'de> {
+        match self {
+            PersistValue::Int(v) => {
+                visitor.visit_i64(v)
+            }
+            PersistValue::IntW(v) => {
+                visitor.visit_i128(v)
+            }
+            PersistValue::Bytes(v) => {
+                visitor.visit_byte_buf(v)
+            }
+            PersistValue::String(v) => {
+                visitor.visit_string(v)
+            }
+            PersistValue::Sequence(v) => {
+                visitor.visit_seq(UnpersistValueSeq(v.into_iter()))
+            }
+            PersistValue::Map(v) => {
+                visitor.visit_map(UnpersistValueMap(v.into_iter(), None))
+            }
+            PersistValue::Float32(v) => {
+                visitor.visit_f32(v)
+            }
+            PersistValue::Float64(v) => {
+                visitor.visit_f64(v)
+            }
+            PersistValue::Meh => visitor.visit_unit(),
+            PersistValue::Bool(v) => visitor.visit_bool(v),
+            PersistValue::None => visitor.visit_unit(),
+        }
+    }
+
+    forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bytes byte_buf
+        tuple seq map unit unit_struct newtype_struct tuple_struct struct
+    }
+    fn deserialize_str<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+        where V: serde::de::Visitor<'de> {
+        match self {
+            PersistValue::String(s) => {
+                visitor.visit_string(s)
+            }
+            _ => {
+                eprintln!("deserialize_str on {:?}", self);
+                Err(PersistError::InvalidInput)
+            }
+        }
+    }
+    fn deserialize_string<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+        where V: serde::de::Visitor<'de> {
+        match self {
+            PersistValue::String(s) => visitor.visit_string(s),
+            _ => {
+                return Err(PersistError::InvalidInput)
+            }
+        }
+    }
+
+    fn deserialize_char<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where V: serde::de::Visitor<'de> {
+        match self {
+            PersistValue::String(s) =>
+                visitor.visit_char(s.chars().next()
+                    .ok_or_else(|| PersistError::InvalidInput)?),
+            _ => {
+                Err(PersistError::InvalidInput)
+            }
+        }
+    }
+
+    fn deserialize_option<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where V: serde::de::Visitor<'de> {
+        if let PersistValue::None = self {
+            visitor.visit_none()
+        } else {
+            visitor.visit_some(self)
+        }
+    }
+
+    fn deserialize_enum<V>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where V: serde::de::Visitor<'de> {
+        struct AccessValue(Option<PersistValue>);
+        impl<'de> VariantAccess<'de> for AccessValue {
+            type Error = PersistError;
+
+            fn unit_variant(self) -> Result<(), Self::Error> {
+                match self.0 {
+                    None | Some(PersistValue::None) => Ok(()),
+                    _ => Err(PersistError::VariantUnexpectedValue)
+                }
+            }
+
+            fn newtype_variant_seed<T>(self, seed: T) -> Result<T::Value, Self::Error>
+            where T: serde::de::DeserializeSeed<'de> {
+                seed.deserialize(self.0.ok_or_else(|| PersistError::VariantWithoutValue)?)
+            }
+
+            fn tuple_variant<V>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error>
+            where V: serde::de::Visitor<'de> {
+                self.0.ok_or_else(|| PersistError::VariantWithoutValue)?.deserialize_seq(visitor)
+            }
+
+            fn struct_variant<V>(self, _fields: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error>
+            where V: serde::de::Visitor<'de> {
+                self.0.ok_or_else(|| PersistError::VariantWithoutValue)?.deserialize_map(visitor)
+            }
+        }
+        struct EnumVal(PersistValue, Option<PersistValue>);
+        impl<'de> EnumAccess<'de> for EnumVal {
+            type Error = PersistError;
+            type Variant = AccessValue;
+
+            fn variant_seed<V>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error>
+            where V: serde::de::DeserializeSeed<'de> {
+                Ok((seed.deserialize(self.0)?, AccessValue(self.1)))
+            }
+        }
+        match self {
+            PersistValue::Sequence(v) => {
+                if v.is_empty() { return Err(PersistError::EnumSeqEmpty) }
+                if v.len() > 2 { return Err(PersistError::EnumTooLong(v.len())) }
+                let mut v = v.into_iter();
+                let item = v.next().unwrap();
+                visitor.visit_enum(EnumVal(item, v.next()))
+            }
+            _ => return Err(PersistError::InvalidInput),
+        }
+    }
+
+    fn deserialize_identifier<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where V: serde::de::Visitor<'de> {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_ignored_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where V: serde::de::Visitor<'de> {
+        self.deserialize_any(visitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for PersistValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: Deserializer<'de> {
+        struct PersistVisitor;
+        impl<'de> serde::de::Visitor<'de> for PersistVisitor {
+            type Value = PersistValue;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                write!(formatter, "PersistValue compatible")
+            }
+
+            fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Self::Value, E>
+                where E: serde::de::Error, {
+                Ok(PersistValue::Bytes(v))
+            }
+            fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+                where E: serde::de::Error, {
+                Ok(PersistValue::Bytes(v.into()))
+            }
+            fn visit_borrowed_bytes<E>(self, v: &'de [u8]) -> Result<Self::Value, E>
+                where E: serde::de::Error, {
+                Ok(PersistValue::Bytes(v.into()))
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
+                where E: serde::de::Error, {
+                Ok(PersistValue::Bool(v))
+            }
+            fn visit_f32<E>(self, v: f32) -> Result<Self::Value, E>
+                where E: serde::de::Error, {
+                Ok(PersistValue::Float32(v))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+                where E: serde::de::Error, {
+                Ok(PersistValue::Float64(v))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+                where E: serde::de::Error, {
+                Ok(PersistValue::String(v))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+                where E: serde::de::Error, {
+                Ok(PersistValue::String(v.into()))
+            }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
+                where E: serde::de::Error, {
+                Ok(PersistValue::String(v.into()))
+            }
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+                where D: Deserializer<'de>, {
+                deserializer.deserialize_any(PersistVisitor)
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+                where E: serde::de::Error, {
+                Ok(PersistValue::Int(v))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+                where
+                    E: serde::de::Error, {
+                if v > (i64::MAX as u64) {
+                    Ok(PersistValue::IntW(v as i128))
+                } else {
+                    Ok(PersistValue::Int(v as i64))
+                }
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E>
+                where E: serde::de::Error, {
+                Ok(PersistValue::None)
+            }
+        }
+        deserializer.deserialize_any(PersistVisitor)
     }
 }
 

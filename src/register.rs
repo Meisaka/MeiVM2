@@ -4,7 +4,7 @@ use serde::{
     de::Visitor,
     Serialize, Deserialize,
 };
-use crate::inc_addr;
+use crate::{PersistValue, inc_addr};
 
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
 pub struct VMRegister {
@@ -54,6 +54,34 @@ impl Serialize for VMRegister {
         let w = self.w.to_le_bytes();
         let out = [x[0], x[1], y[0], y[1], z[0], z[1], w[0], w[1]];
         serializer.serialize_bytes(&out)
+    }
+}
+
+impl TryFrom<&'_ PersistValue> for VMRegister {
+    type Error = ();
+
+    fn try_from(value: &PersistValue) -> Result<Self, Self::Error> {
+        match value {
+            PersistValue::Bytes(v) => {
+                if v.len() < 8 {
+                    return Err(())
+                }
+                let x = u16::from_le_bytes(v[0..2].try_into().unwrap());
+                let y = u16::from_le_bytes(v[2..4].try_into().unwrap());
+                let z = u16::from_le_bytes(v[4..6].try_into().unwrap());
+                let w = u16::from_le_bytes(v[6..8].try_into().unwrap());
+                Ok(VMRegister{x,y,z,w})
+            }
+            PersistValue::Sequence(seq) => {
+                Ok(VMRegister{
+                    x: seq.get(0).and_then(|v| v.as_u16()).ok_or(())?,
+                    y: seq.get(1).and_then(|v| v.as_u16()).ok_or(())?,
+                    z: seq.get(2).and_then(|v| v.as_u16()).ok_or(())?,
+                    w: seq.get(3).and_then(|v| v.as_u16()).ok_or(())?
+                })
+            }
+            _ => Err(())
+        }
     }
 }
 

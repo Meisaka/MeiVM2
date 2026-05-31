@@ -42,6 +42,7 @@ use meivm2::{
     vectormath::Point2,
     vm_write,
     write_persist,
+    PersistValue,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -133,14 +134,14 @@ async fn sim_parse_chat(
                 let param = split.next()?;
                 if let Some(color) = settings.parse_color_string(param) {
                     vmuser.user_color_loaded = true;
-                    vmuser.ship.set_color(color);
+                    vmuser.set_color(color);
                 }
             }
             "dump" => { sim_vm.user_dump(user_id); }
             "summon" => {
                 let vmuser = sim_vm.user_new(user_id);
                 vmuser.user_color_loaded = true;
-                vmuser.ship.set_color(user_color);
+                vmuser.set_color(user_color);
             }
             "auth" | "login" | "logon" => {
                 let id = (split.next()?, split.next()?, split.next()?, split.next()?);
@@ -402,7 +403,11 @@ async fn simulation(settings: &'static ServerState,
     let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
     let mut sim_vm =
         fs::read("wave.state").await.ok()
-        .and_then(|state| read_persist(&state).expect("invalid wave state")).unwrap_or_else(SimulationVM::new);
+        .and_then(|state|
+            PersistValue::load_from_buffer(&state).ok())
+        .map(|v| Box::new(SimulationVM::load_from_persist(v)
+            .expect("invalid wave state")))
+        .unwrap_or_else(SimulationVM::new);
     tokio::spawn(command_socket_task(cmd_rep_rx, cmd_tx));
     let mut persist_interval = time::interval(time::Duration::from_secs(60));
     enum SimulationSelect {
@@ -531,10 +536,10 @@ async fn simulation(settings: &'static ServerState,
                     for elem in vm_core.mod_selects {
                         write_ule(elem);
                     }
-                    write_ule(user.ship.flight.current_vel_x);
-                    write_ule(user.ship.flight.current_vel_y);
-                    write_ule(user.ship.flight.current_compass);
-                    write_ule(user.ship.flight.color);
+                    write_ule(user.flight.current_vel_x);
+                    write_ule(user.flight.current_vel_y);
+                    write_ule(user.flight.current_compass);
+                    write_ule(user.flight.color);
                     match ext_client.to_socket.try_send(ClientData::Binary(state.into())) {
                         Err(mpsc::error::TrySendError::Closed(_)) => {
                             let Some(session) = ext_users.get_mut(&id) else {
@@ -625,10 +630,10 @@ async fn simulation(settings: &'static ServerState,
                         for elem in vm_core.mod_selects {
                             write_ule(elem);
                         }
-                        write_ule(user_vm.ship.flight.current_vel_x);
-                        write_ule(user_vm.ship.flight.current_vel_y);
-                        write_ule(user_vm.ship.flight.current_compass);
-                        write_ule(user_vm.ship.flight.color);
+                        write_ule(user_vm.flight.current_vel_x);
+                        write_ule(user_vm.flight.current_vel_y);
+                        write_ule(user_vm.flight.current_compass);
+                        write_ule(user_vm.flight.color);
                         session.to_socket.try_send(ClientData::Binary(state.into())).ok();
                     }
                     ExtCommand::ThreadRead(core_id, addr, count) => {
@@ -716,15 +721,15 @@ async fn simulation(settings: &'static ServerState,
                         let Some(eid) = get_me_the_next_i64_please(&mut args) else { continue };
                         let Some(x) = get_me_the_next_i64_please(&mut args) else { continue };
                         let Some(y) = get_me_the_next_i64_please(&mut args) else { continue };
-                        let Some(user) = sim_vm.find_user_eid(eid as u32) else { continue };
-                        user.ship.phy.pos = Point2::new(x as f32, y as f32);
+                        let Some(phy) = sim_vm.find_phy_eid(eid as u32) else { continue };
+                        phy.pos = Point2::new(x as f32, y as f32);
                     }
                     2 => {
                         let Some(eid) = get_me_the_next_i64_please(&mut args) else { continue };
                         let Some(x) = get_me_the_next_i64_please(&mut args) else { continue };
                         let Some(y) = get_me_the_next_i64_please(&mut args) else { continue };
-                        let Some(user) = sim_vm.find_user_eid(eid as u32) else { continue };
-                        user.ship.phy.vel = Point2::new(x as f32, y as f32);
+                        let Some(phy) = sim_vm.find_phy_eid(eid as u32) else { continue };
+                        phy.vel = Point2::new(x as f32, y as f32);
                     }
                     3 => {
                         let Some(eid) = get_me_the_next_i64_please(&mut args) else { continue };
@@ -752,59 +757,64 @@ async fn simulation(settings: &'static ServerState,
                     "resetall" => { sim_vm.sys_halt_all(); }
                     "reload" => {
                         if let Ok(state) = fs::read("wave.state").await {
-                            if let Ok(vm) = read_persist(&state) {
-                                eprintln!("loaded vm state from file");
-                                *sim_vm.as_mut() = vm;
+                            if let Ok(vm) = PersistValue::load_from_buffer(&state) {
+                                let vm = SimulationVM::load_from_persist(vm);
+                                if let Some(vm) = vm {
+                                    eprintln!("loaded vm state from file");
+                                    *sim_vm.as_mut() = vm;
+                                }
                             }
                         }
                     }
                     "veldiv" => {
-                        sim_vm.velocities_mul(0.5);
+                        sim_vm.ships_apply(|ship, phy, _| {
+                            phy.vel *= 0.5;
+                        });
                     }
                     "spindiv" => {
-                        sim_vm.ships_apply(|ship, _| {
-                            ship.phy.spin *= 0.5;
+                        sim_vm.ships_apply(|ship, phy, _| {
+                            phy.spin *= 0.5;
                         });
                     }
                     "spinno" => {
-                        sim_vm.ships_apply(|ship, _| {
-                            ship.phy.spin = 0.0;
+                        sim_vm.ships_apply(|ship, phy, _| {
+                            phy.spin = 0.0;
                         });
                     }
                     "scatterspin" => {
                         let mut rng = rand::thread_rng();
-                        sim_vm.ships_apply(|ship, _| {
-                            ship.phy.spin = rng.gen_range(-5.0..5.0);
-                            ship.phy.heading = rng.gen_range(0.0..1.0);
+                        sim_vm.ships_apply(|ship, phy, _| {
+                            phy.spin = rng.gen_range(-5.0..5.0);
+                            phy.heading = rng.gen_range(0.0..1.0);
                         });
                     }
                     "scattervel" => {
                         let mut rng = rand::thread_rng();
-                        sim_vm.ships_apply(|ship, _| {
+                        sim_vm.ships_apply(|ship, phy, _| {
                             let (dir_s, dir_c) = rng.gen_range(0.0..core::f32::consts::TAU).sin_cos();
                             let speed: f32 = rng.gen_range(10.0..100.0);
-                            ship.phy.vel = Point2::new(dir_c, dir_s) * speed;
+                            phy.vel = Point2::new(dir_c, dir_s) * speed;
                         });
                     }
                     "scatterpos" => {
                         let mut rng = rand::thread_rng();
-                        sim_vm.ships_apply(|ship, _| {
-                            ship.phy.pos = Point2::new(
+                        sim_vm.ships_apply(|ship, phy, _| {
+                            phy.pos = Point2::new(
                                 rng.gen_range(0.0..1920.0),
                                 rng.gen_range(0.0..1080.0));
                         });
                     }
                     "scatterall" => {
                         let mut rng = rand::thread_rng();
-                        sim_vm.ships_apply(|ship, _| {
-                            ship.phy.pos = Point2::new(
+                        sim_vm.ships_apply(|ship, phy, _| {
+                            phy.pos = Point2::new(
                                 rng.gen_range(0.0..1920.0),
                                 rng.gen_range(0.0..256.0));
                             let (dir_s, dir_c) = rng.gen_range(0.0..core::f32::consts::TAU).sin_cos();
                             let speed: f32 = rng.gen_range(10.0..100.0);
-                            ship.phy.vel = Point2::new(dir_c, dir_s) * speed;
-                            ship.phy.spin = rng.gen_range(-5.0..5.0);
-                            ship.phy.heading = rng.gen_range(0.0..1.0);
+                            phy.vel = Point2::new(dir_c, dir_s) * speed;
+                            phy.spin = rng.gen_range(-5.0..5.0);
+                            phy.heading = rng.gen_range(0.0..1.0);
                         });
                     }
                     "save" => {
