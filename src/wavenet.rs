@@ -817,6 +817,12 @@ async fn simulation(settings: &'static ServerState,
                             phy.heading = rng.gen_range(0.0..1.0);
                         });
                     }
+                    "spawnroid" => {
+                        let mut rng = rand::thread_rng();
+                        let (_, phy, roid) = sim_vm.instance_roid();
+                        phy.randomize_position();
+                        roid.scale = rng.gen_range(8..25);
+                    }
                     "save" => {
                         if let Ok(state) = write_persist(sim_vm.as_ref()) {
                             if let Err(e) = fs::write("wave.state", &state).await {

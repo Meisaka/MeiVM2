@@ -1237,9 +1237,38 @@ impl Serialize for MemoryBlock {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Roid {
+    pub scale: u8,
+    pub material: u8,
+    #[serde(skip)]
+    health: u32,
+}
+
+impl Default for Roid {
+    fn default() -> Self {
+        Self {
+            scale: 15,
+            material: 0,
+            health: 100,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum EntityKind {
     Ship(Ship),
+    Roid(Roid),
+}
+impl<'a> TryFrom<&'a EntityKind> for &'a Ship {
+    type Error = ();
+
+    fn try_from(value: &'a EntityKind) -> Result<Self, Self::Error> {
+        match value {
+            EntityKind::Ship(ship) => Ok(ship),
+            _ => Err(())
+        }
+    }
 }
 
 impl Serialize for EntityKind {
@@ -1248,7 +1277,9 @@ impl Serialize for EntityKind {
         let name = "EntityKind";
         match self {
             EntityKind::Ship(_) => serializer.serialize_unit_variant(
-                name, 0, "Ship")
+                name, 0, "Ship"),
+            EntityKind::Roid(value) => serializer.serialize_newtype_variant(
+                name, 1, "Roid", value)
         }
     }
 }
@@ -1272,6 +1303,18 @@ impl EntityKind {
                     _ => unimplemented!("Ship variant")
                 }
                 EntityKind::Ship(Ship::default())
+            }
+            "Roid" => {
+                let roid = match seq.next() {
+                    None | Some(PersistValue::None) => {
+                        Roid::default()
+                    }
+                    Some(value @ PersistValue::Map(_)) => {
+                        value.deserialize_into().expect("or else!")
+                    }
+                    _ => unimplemented!("Roid variant")
+                };
+                EntityKind::Roid(roid)
             }
             _ => {
                 unimplemented!("unknown EntityKind {ident}");
@@ -1392,6 +1435,9 @@ pub struct NavEntry {
 pub struct Ship {
     pub near: Vec<NavEntry>,
     pub narrow: Option<NavEntry>,
+    pub ray: Option<NavEntry>,
+    pub ident: bool,
+    pub color: u16,
 }
 
 impl Default for Ship {
@@ -1399,6 +1445,9 @@ impl Default for Ship {
         Self {
             near: Vec::with_capacity(8),
             narrow: None,
+            ray: None,
+            ident: false,
+            color: 0xffff,
         }
     }
 }
@@ -1454,7 +1503,7 @@ impl Ship {
         Some((
             Ship {
                 near: Vec::with_capacity(8),
-                narrow: None,
+                ..Default::default()
             },
             eid,
             phy,
@@ -1730,14 +1779,14 @@ impl VMUser {
 
     fn io_decode<'p>(&'p mut self, proc: &'p mut WaveProc, addr: u16) -> Option<(&'p mut dyn ModuleBank, u8)> {
         let (io, offset) = match addr {
-            0x00..0x20 => (IOModule::Thread, addr as u8),
-            0x20..0x40 => (IOModule::Module(proc.mod_selects[0]), (addr - 0x20) as u8),
-            0x40..0x60 => (IOModule::Module(proc.mod_selects[1]), (addr - 0x40) as u8),
-            0x60..0x80 => (IOModule::Module(proc.mod_selects[2]), (addr - 0x60) as u8),
-            0x80..0xa0 => (IOModule::Module(proc.mod_selects[3]), (addr - 0x80) as u8),
-            0xa0..0xc0 => (IOModule::Module(proc.mod_selects[4]), (addr - 0xa0) as u8),
-            0xc0..0xe0 => (IOModule::Module(proc.mod_selects[5]), (addr - 0xc0) as u8),
-            0xe0..0x100 => (IOModule::Module(proc.mod_selects[6]), (addr - 0xe0) as u8),
+            0x00..=0x1f => (IOModule::Thread, addr as u8),
+            0x20..=0x3f => (IOModule::Module(proc.mod_selects[0]), (addr - 0x20) as u8),
+            0x40..=0x5f => (IOModule::Module(proc.mod_selects[1]), (addr - 0x40) as u8),
+            0x60..=0x7f => (IOModule::Module(proc.mod_selects[2]), (addr - 0x60) as u8),
+            0x80..=0x9f => (IOModule::Module(proc.mod_selects[3]), (addr - 0x80) as u8),
+            0xa0..=0xbf => (IOModule::Module(proc.mod_selects[4]), (addr - 0xa0) as u8),
+            0xc0..=0xdf => (IOModule::Module(proc.mod_selects[5]), (addr - 0xc0) as u8),
+            0xe0..=0xff => (IOModule::Module(proc.mod_selects[6]), (addr - 0xe0) as u8),
             _ => return None,
         };
         Some((match io {
@@ -2046,7 +2095,8 @@ impl SimulationVM {
         let (_, maybe_phy) = self.physics_entities.get(ship_index)?;
         let maybe_entity = self.display_entities.get(ship_index)?;
         let ship = match maybe_entity {
-            (_, EntityKind::Ship(ship)) => ship
+            (_, EntityKind::Ship(ship)) => ship,
+            (_, _) => unreachable!()
         };
         Some((user, maybe_phy, ship))
     }
@@ -2056,7 +2106,8 @@ impl SimulationVM {
         let (_, maybe_phy) = self.physics_entities.get_mut(ship_index)?;
         let maybe_entity = self.display_entities.get_mut(ship_index)?;
         let ship = match maybe_entity {
-            (_, EntityKind::Ship(ship)) => ship
+            (_, EntityKind::Ship(ship)) => ship,
+            (_, _) => unreachable!()
         };
         Some((user, maybe_phy, ship))
     }
@@ -2170,6 +2221,7 @@ impl SimulationVM {
                         EntityKind::Ship(ship) => {
                             apply(ship, phy, *uid);
                         }
+                        _ => unreachable!("user attached to a non-Ship!")
                     }
                 }
             }
@@ -2187,62 +2239,81 @@ impl SimulationVM {
         }
     }
 
-    fn instance_ship(&mut self, eid: u32) -> (usize, &mut PhysicsEntity, &mut Ship) {
+    fn instance_ship(&mut self) -> (usize, u32, &mut PhysicsEntity, &mut Ship) {
         let ship_index = self.display_entities.len();
         let phys_index = self.physics_entities.len();
         if phys_index != ship_index {
             todo!("meisaka did not make adding different object kinds happen properly")
         }
         let phy = PhysicsEntity::default();
+        let eid = self.gen_eid();
         self.physics_entities.push((eid, phy));
         self.display_entities.push((eid, EntityKind::Ship(Ship::default())));
         let (_, phy) = self.physics_entities.last_mut().unwrap();
         let (_, ent) = self.display_entities.last_mut().unwrap();
         match ent {
-            EntityKind::Ship(ship) => (ship_index, phy, ship),
+            EntityKind::Ship(ship) => (ship_index, eid, phy, ship),
             _ => unreachable!("instance_ship is borked")
         }
     }
 
-    pub fn tick(&mut self, tick_count: usize) {
+    pub fn instance_roid(&mut self) -> (usize, &mut PhysicsEntity, &mut Roid) {
+        let entity_index = self.display_entities.len();
+        let phys_index = self.physics_entities.len();
+        if phys_index != entity_index {
+            todo!("meisaka did not make adding different object kinds happen properly")
+        }
+        let phy = PhysicsEntity::default();
+        let eid = self.gen_eid();
+        self.physics_entities.push((eid, phy));
+        self.display_entities.push((eid, EntityKind::Roid(Roid::default())));
+        let (_, phy) = self.physics_entities.last_mut().unwrap();
+        let (_, ent) = self.display_entities.last_mut().unwrap();
+        match ent {
+            EntityKind::Roid(roid) => (entity_index, phy, roid),
+            _ => unreachable!("instance_roid is borked")
+        }
+    }
+
+    pub fn gen_eid(&self) -> u32 {
         let mut rng = rand::thread_rng();
+        let mut eid = rng.gen_range(1..=u32::MAX);
+        let mut retry = 0;
+        while
+            self.display_entities.iter()
+                .any(|(id, _)| *id == eid)
+            || self.users.iter()
+                .any(|(_, u)| u.eid != 0 && u.eid == eid)
+            {
+            eid = rng.gen_range(1..=u32::MAX);
+            retry += 1;
+            if retry > 50 {
+                panic!("can not assign an eid");
+            }
+        }
+        eid
+    }
+
+    pub fn tick(&mut self, tick_count: usize) {
         let queue_size = self.processes.len();
         let mut ticks = 0;
         let delta_time = 0.018f32;
         let delta_time_s = delta_time * delta_time;
-        let users = &raw const self.users;
         /* 00  0,-12 */
         /* 01  7, 12 */
         /* 02 -7, 12 */
         // radius^2 = 193
         // radius = 13.892443989......
         //let ship_radius = 13.9;
-        const SHIP_RADIUS: f32 = 10.0;
-        const SHIP_COLLIDER: f32 = SHIP_RADIUS * 2.0;
-        const SHIP_COLLIDER2: f32 = SHIP_COLLIDER * SHIP_COLLIDER;
         //let ship_radius2 = 193.0f32 * 4.0;
         let mut append_ship_uid = Vec::new();
         for (uid, user) in self.users.iter_mut() {
             let uid = *uid;
-            if user.eid == 0 {
-                let mut eid = rng.gen_range(1..=0xffff);
-                let mut retry = 0;
-                while unsafe {
-                    (&*users).iter().find(|(_, u)| u.eid != 0 && u.eid == eid).is_some()
-                } {
-                    eid = rng.gen_range(0..=0xffff);
-                    retry += 1;
-                    if retry > 50 {
-                        panic!("can not assign an eid");
-                    }
-                }
-                user.eid = eid;
-            }
             if user.ident_time > 0 {
                 user.ident_time -= 1;
             }
             let Some(ship_index) = &user.ship_index else {
-                append_ship_uid.push((uid, user.eid));
+                append_ship_uid.push(uid);
                 continue;
             };
             //if self.collision_entities.len() == 0 { user.ident_time = 1; }
@@ -2257,6 +2328,8 @@ impl SimulationVM {
             let flight = &mut user.flight;
             let nav = &mut user.nav;
             let radar = &mut user.rad;
+            ship.ident = user.ident_time > 0;
+            ship.color = flight.color;
             radar.number_scan_returns = 0;
             for index in 0..6 {
                 if let Some(near) = ship.near.get(index) {
@@ -2266,20 +2339,11 @@ impl SimulationVM {
                     radar.scans[index] = (0, 0, 0);
                 }
             }
-            let mut pos = phy.pos;
-            let mut vel = phy.vel;
-            let mut accel = phy.accel;
-            pos += vel * delta_time + accel * delta_time_s;
-            vel = vel + accel * delta_time;
-            let vel_abs = vel.length();
-            if vel_abs > 1024.0 {
-                vel = vel * vel_abs.recip() * 1024.0;
-            }
-            phy.heading = (phy.heading + phy.spin * delta_time).fract();
-            let (head_s, head_c) = (phy.heading * f32::consts::TAU).sin_cos();
-            phy.head_vec = Point2::new(head_s, -head_c);
-            let rot_x = Point2::new(head_c, head_s);
-            let rot_y = Point2::new(head_s, -head_c);
+            let pos = phy.pos;
+            let vel = phy.vel;
+            let accel: Point2;
+            let rot_x = phy.head_vec.crossed();
+            let rot_y = phy.head_vec;
             let engine_limited = flight.engine & 15;
             let engine_on = engine_limited != 0;
             let gyro_abs = (flight.engine & (16|32)) == (16|32);
@@ -2363,22 +2427,6 @@ impl SimulationVM {
             } else {
                 accel = Point2::default();
             }
-            if pos.x < 0.0 {
-                pos.x += RIGHT_EDGE;
-                //vel.x = -vel.x;
-            }
-            if pos.x > RIGHT_EDGE {
-                pos.x -= RIGHT_EDGE;
-                //vel.x = -vel.x;
-            }
-            if pos.y < 0.0 {
-                pos.y += BOTTOM_EDGE;
-                //vel.y = -vel.y;
-            }
-            if pos.y > BOTTOM_EDGE {
-                pos.y -= BOTTOM_EDGE;
-                //vel.y = -vel.y;
-            }
             nav.current_ship_x = pos.x.round().clamp(-32768.0, 32767.0) as i16 as u16;
             nav.current_ship_y = pos.y.round().clamp(-32768.0, 32767.0) as i16 as u16;
             if nav.target_select == 0 {
@@ -2415,23 +2463,48 @@ impl SimulationVM {
                     i_abs_heading.wrapping_neg() & 0x7fff,
                 );
             }
-            phy.pos = pos;
-            phy.vel = vel;
             phy.accel = accel;
         }
-        for (uid, eid) in append_ship_uid {
-            let (ship_index, phy, _) =
-                self.instance_ship(eid);
+        for (_, phy) in self.physics_entities.iter_mut() {
+            let mut pos = phy.pos;
+            let mut vel = phy.vel;
+            let accel = phy.accel;
+            pos += vel * delta_time + accel * delta_time_s;
+            vel = vel + accel * delta_time;
+            let vel_abs = vel.length();
+            if vel_abs > 1024.0 {
+                vel = vel * vel_abs.recip() * 1024.0;
+            }
+            if pos.x < 0.0 { pos.x += RIGHT_EDGE; }
+            if pos.x > RIGHT_EDGE { pos.x -= RIGHT_EDGE; }
+            if pos.y < 0.0 { pos.y += BOTTOM_EDGE; }
+            if pos.y > BOTTOM_EDGE { pos.y -= BOTTOM_EDGE; }
+            phy.heading = (phy.heading + phy.spin * delta_time).fract();
+            let (head_s, head_c) = (phy.heading * f32::consts::TAU).sin_cos();
+            phy.head_vec = Point2::new(head_s, -head_c);
+            phy.pos = pos;
+            phy.vel = vel;
+            phy.accel = Point2::default();
+        }
+        for uid in append_ship_uid {
+            let (ship_index, eid, phy, _) =
+                self.instance_ship();
             phy.randomize_position();
-            self.users.get_mut(&uid).unwrap().ship_index = Some(ship_index);
+            let user = self.users.get_mut(&uid).unwrap();
+            user.ship_index = Some(ship_index);
+            user.eid = eid;
         }
         let entity_count = self.physics_entities.len();
+        const SHIP_RADIUS: f32 = 10.0;
+        const ROID_RADIUS: f32 = 15.0;
         for (_, lhs_ent) in self.display_entities.iter_mut() {
             match lhs_ent {
                 EntityKind::Ship(ship) => {
                     ship.near.clear();
                     ship.narrow = None;
+                    ship.ray = None;
                 }
+                _ => {}
             }
         }
         let mut phy_slice = self.physics_entities.as_mut_slice();
@@ -2450,96 +2523,154 @@ impl SimulationVM {
             lhs_count += 0;
             phy_slice = rhs_slice;
             ent_slice = rhs_ent_slice;
-            //if lhs_index == 0 { unsafe{&mut *self.collision_entities[0]}.ident_time = 50; }
-            let lhs_ship;
-            match lhs_ent {
+            let lhs_radius: f32;
+            let mut lhs_roid;
+            let mut lhs_ship = match lhs_ent {
                 EntityKind::Ship(ship) => {
-                    lhs_ship = ship;
+                    lhs_radius = SHIP_RADIUS;
+                    lhs_roid = None;
+                    Some(ship)
                 }
-            }
+                EntityKind::Roid(roid) => {
+                    lhs_radius = roid.scale as f32;
+                    lhs_roid = Some(roid);
+                    None
+                }
+            };
+            //if lhs_index == 0 { unsafe{&mut *self.collision_entities[0]}.ident_time = 50; }
             for (
                 (rhs_eid, rhs_phy),
-                (rhs_ent_eid, rhs_ent)
+                (rhs_ent_eid, ref mut rhs_ent)
                 ) in phy_slice.iter_mut().zip(ent_slice.iter_mut()) {
                 let rhs_eid = *rhs_eid;
                 assert_eq!(rhs_eid, *rhs_ent_eid);
-                let rhs_ship;
-                match rhs_ent {
+                let rhs_radius;
+                let rhs_roid;
+                let rhs_ship = match rhs_ent {
                     EntityKind::Ship(ship) => {
-                        rhs_ship = ship;
+                        rhs_radius = SHIP_RADIUS;
+                        rhs_roid = None;
+                        Some(ship)
                     }
-                }
+                    EntityKind::Roid(roid) => {
+                        rhs_radius = roid.scale as f32;
+                        rhs_roid = Some(roid);
+                        None
+                    }
+                };
                 let mut lhs_pos = lhs_phy.pos.clone();
                 let mut rhs_pos = rhs_phy.pos.clone();
                 let mut lhs_vel = lhs_phy.vel.clone();
                 let mut rhs_vel = rhs_phy.vel.clone();
                 let wrapped_dist = evil_point_wrapping_diff_function(lhs_pos, rhs_pos);
 
-                let dist_sq = lhs_pos.distance2(rhs_pos);
-                {
-                    let dist = wrapped_dist.length();
+                let dist = wrapped_dist.length();
+                if lhs_ship.is_some() || rhs_ship.is_some() {
                     let l_diff = (wrapped_dist).normal();
                     let l_cosine = lhs_phy.head_vec.dot(-l_diff);
                     let r_cosine = rhs_phy.head_vec.dot(l_diff);
-                    let l_nav = NavEntry {
-                        dist,
-                        eid: rhs_eid,
-                        pos: rhs_pos,
-                        sine_norm: lhs_phy.head_vec.crossed().dot(-l_diff),
-                        cosine_norm: l_cosine,
-                        r_cosine_norm: r_cosine,
-                    };
-                    let r_nav = NavEntry {
-                        dist,
-                        eid: lhs_eid,
-                        pos: lhs_pos,
-                        sine_norm: rhs_phy.head_vec.crossed().dot(l_diff),
-                        cosine_norm: r_cosine,
-                        r_cosine_norm: l_cosine,
-                    };
-                    let mut l_index = 0;
-                    let near = &mut lhs_ship.near;
-                    if l_cosine > 0.5 {
-                        if let Some(narrow) = &lhs_ship.narrow {
-                            if l_cosine + r_cosine > narrow.cosine_norm + narrow.r_cosine_norm {
+                    if let Some(lhs_ship) = lhs_ship.as_mut() {
+                        let l_nav = NavEntry {
+                            dist,
+                            eid: rhs_eid,
+                            pos: rhs_pos,
+                            sine_norm: lhs_phy.head_vec.crossed().dot(-l_diff),
+                            cosine_norm: l_cosine,
+                            r_cosine_norm: r_cosine,
+                        };
+                        let mut l_index = 0;
+                        let near = &mut lhs_ship.near;
+                        if l_cosine > 0.0 {
+                            let cast_dist = (l_nav.sine_norm * dist).abs();
+                            if cast_dist <= rhs_radius {
+                                if let Some(ray) = &lhs_ship.ray {
+                                    if ray.dist > dist {
+                                        lhs_ship.ray = Some(l_nav.clone())
+                                    }
+                                } else {
+                                    lhs_ship.ray = Some(l_nav.clone())
+                                }
+                                if dist < 100.0 {
+                                    if let Some(roid) = rhs_roid {
+                                        if roid.health > 0 {
+                                            roid.health -= 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if l_cosine > 0.5 {
+                            if let Some(narrow) = &lhs_ship.narrow {
+                                if l_cosine + r_cosine > narrow.cosine_norm + narrow.r_cosine_norm {
+                                    lhs_ship.narrow = Some(l_nav.clone());
+                                }
+                            } else {
                                 lhs_ship.narrow = Some(l_nav.clone());
                             }
-                        } else {
-                            lhs_ship.narrow = Some(l_nav.clone());
+                        }
+                        while l_index < near.len() && l_index < 8 {
+                            let l_item = &near[l_index];
+                            if l_item.dist >= dist { break }
+                            l_index += 1;
+                        }
+                        if l_index < 8 {
+                            near.insert(l_index, l_nav);
+                            if near.len() >= 8 { near.pop(); }
                         }
                     }
-                    while l_index < near.len() && l_index < 8 {
-                        let l_item = &near[l_index];
-                        if l_item.dist >= dist { break }
-                        l_index += 1;
-                    }
-                    if l_index < 8 {
-                        near.insert(l_index, l_nav);
-                        if near.len() >= 8 { near.pop(); }
-                    }
-                    let mut l_index = 0;
-                    let near = &mut rhs_ship.near;
-                    if r_cosine > 0.5 {
-                        if let Some(narrow) = &rhs_ship.narrow {
-                            if r_cosine + l_cosine > narrow.cosine_norm + narrow.r_cosine_norm {
+                    if let Some(rhs_ship) = rhs_ship {
+                        let mut l_index = 0;
+                        let r_nav = NavEntry {
+                            dist,
+                            eid: lhs_eid,
+                            pos: lhs_pos,
+                            sine_norm: rhs_phy.head_vec.crossed().dot(l_diff),
+                            cosine_norm: r_cosine,
+                            r_cosine_norm: l_cosine,
+                        };
+                        let near = &mut rhs_ship.near;
+                        if r_cosine > 0.0 {
+                            let cast_dist = (r_nav.sine_norm * dist).abs();
+                            if cast_dist <= lhs_radius {
+                                if let Some(ray) = &rhs_ship.ray {
+                                    if ray.dist > dist {
+                                        rhs_ship.ray = Some(r_nav.clone())
+                                    }
+                                } else {
+                                    rhs_ship.ray = Some(r_nav.clone())
+                                }
+                                if dist < 100.0 {
+                                    if let Some(roid) = &mut lhs_roid {
+                                        if roid.health > 0 {
+                                            roid.health -= 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if r_cosine > 0.5 {
+                            if let Some(narrow) = &rhs_ship.narrow {
+                                if r_cosine + l_cosine > narrow.cosine_norm + narrow.r_cosine_norm {
+                                    rhs_ship.narrow = Some(r_nav.clone());
+                                }
+                            } else {
                                 rhs_ship.narrow = Some(r_nav.clone());
                             }
-                        } else {
-                            rhs_ship.narrow = Some(r_nav.clone());
+                        }
+                        while l_index < near.len() && l_index < 8 {
+                            let l_item = &near[l_index];
+                            if l_item.dist >= dist { break }
+                            l_index += 1;
+                        }
+                        if l_index < 8 {
+                            near.insert(l_index, r_nav);
+                            if near.len() >= 8 { near.pop(); }
                         }
                     }
-                    while l_index < near.len() && l_index < 8 {
-                        let l_item = &near[l_index];
-                        if l_item.dist >= dist { break }
-                        l_index += 1;
-                    }
-                    if l_index < 8 {
-                        near.insert(l_index, r_nav);
-                        if near.len() >= 8 { near.pop(); }
-                    }
                 }
-                if dist_sq < SHIP_COLLIDER2 {
-                    let diff = (SHIP_COLLIDER2 - dist_sq).sqrt();
+                let intercept = lhs_radius + rhs_radius;
+                if dist < intercept {
+                    let diff = intercept - dist;
                     let lr_norm = (rhs_pos - lhs_pos).normal();
                     let lr_tan = Point2::new(lr_norm.y, -lr_norm.x);
                     // if this is < 1.0, then energy wil be lost in each collision
@@ -2590,11 +2721,46 @@ impl SimulationVM {
             }
         }
         let mut energy = 0f64;
-        for lhs_index in 0..entity_count {
-            let (_, lhs_phy) = &self.physics_entities[lhs_index];
+        for (_, lhs_phy) in self.physics_entities.iter() {
             energy += lhs_phy.vel.length2() as f64;
         }
         //eprint!("ENERGY: {energy}\r");
+        let mut removals = Vec::new();
+        for (index, (_, ent)) in self.display_entities.iter_mut().enumerate() {
+            match ent {
+                EntityKind::Roid(roid) => {
+                    if roid.health == 0 {
+                        if roid.scale < 4 {
+                            removals.push(index);
+                        } else {
+                            roid.scale -= 1;
+                            roid.health = roid.scale as u32 * 16;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !removals.is_empty() {
+            removals.sort_by(|a, b| b.cmp(a));
+            let mut last_r = usize::MAX;
+            for r in removals {
+                assert!(r < last_r);
+                last_r = r;
+                self.display_entities.swap_remove(r);
+                self.physics_entities.swap_remove(r);
+            }
+            for (_, user) in self.users.iter_mut() {
+                let Some(ship_index) = user.ship_index.clone() else {
+                    continue
+                };
+                if ship_index >= self.physics_entities.len()
+                    || self.physics_entities[ship_index].0 != user.eid {
+                    user.ship_index = self.physics_entities
+                        .iter().position(|(eid, _)| *eid == user.eid);
+                }
+            }
+        }
         while ticks < tick_count {
             let mut proc_index = 0;
             while proc_index < queue_size {
@@ -2689,22 +2855,20 @@ impl SimulationVM {
             };
             let (_, phy) = &self.physics_entities[ship_index];
             let (_, ship) = &self.display_entities[ship_index];
-            let ship = match ship {
-                EntityKind::Ship(ship) => ship,
-            };
+            let ship: &Ship = ship.try_into().expect("user attached to Ship");
             let x = phy.pos.x as i16 as u16;
             let y = phy.pos.y as i16 as u16;
             let h = (phy.heading * 32768.0) as i16 as u16;
-            let c = user.flight.color;
-            if user.ident_time > 0 {
+            let c = ship.color;
+            if ship.ident {
                 out.push(6); // with IDENT
             } else {
                 out.push(5); // simple update
             }
-            out.push(x as u8); out.push((x >> 8) as u8);
-            out.push(y as u8); out.push((y >> 8) as u8);
-            out.push(h as u8); out.push((h >> 8) as u8);
-            out.push(c as u8); out.push((c >> 8) as u8);
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&c.to_le_bytes());
             out.extend_from_slice(&user.eid.to_le_bytes());
             if user.requested_fields != 0 {
                 out.push(8); // with user_login
@@ -2745,6 +2909,44 @@ impl SimulationVM {
                 out.extend_from_slice(&item.cosine_norm.to_le_bytes());
                 out.extend_from_slice(&item.r_cosine_norm.to_le_bytes());
             }
+            if let Some(item) = &ship.ray {
+                out.push(12);
+                out.extend_from_slice(&item.pos.x.to_le_bytes());
+                out.extend_from_slice(&item.pos.y.to_le_bytes());
+                out.extend_from_slice(&item.dist.to_le_bytes());
+                out.extend_from_slice(&item.eid.to_le_bytes());
+                out.extend_from_slice(&item.sine_norm.to_le_bytes());
+                out.extend_from_slice(&item.cosine_norm.to_le_bytes());
+                out.extend_from_slice(&item.r_cosine_norm.to_le_bytes());
+            }
+        }
+        let entity_count = self.display_entities.len();
+        for index in 0..entity_count {
+            let (_, phy) = &self.physics_entities[index];
+            let (_, kind) = &self.display_entities[index];
+            let x = phy.pos.x as i16 as u16;
+            let y = phy.pos.y as i16 as u16;
+            let h = (phy.heading * 32768.0) as i16 as u16;
+            let kind_id: u8;
+            match kind {
+                EntityKind::Ship(_) => continue,
+                EntityKind::Roid(_) => {
+                    kind_id = 1;
+                }
+            };
+            out.push(11);
+            out.push(kind_id);
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            match kind {
+                EntityKind::Ship(_) => {}
+                EntityKind::Roid(roid) => {
+                    out.push(roid.scale);
+                    out.push(roid.material);
+                }
+            };
         }
         if !self.collision_events.is_empty() {
             for hit in self.collision_events.iter() {
@@ -2951,6 +3153,7 @@ mod tests {
         vm.user_run(0);
         let mut t = 0;
         while t < 10000 {
+            vm.tick(40);
             vm.tick(40);
             let u = vm.users.get(&0).expect("thread 0");
             if !u.proc.is_running { break }
@@ -3776,9 +3979,11 @@ mod tests {
         };
         for uid in [9230529035839] {
             let eid = state.users.get_mut(&uid).unwrap().eid;
-            let (ship_index, phy, _) =
-                state.instance_ship(eid);
+            let (ship_index, eid, phy, _) =
+                state.instance_ship();
             phy.randomize_position();
+            state.display_entities[ship_index].0 = 1;
+            state.physics_entities[ship_index].0 = 1;
             state.users.get_mut(&uid).unwrap()
                 .ship_index = Some(ship_index);
         }

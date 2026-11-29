@@ -491,12 +491,16 @@ CPRT = (R/W) Core protection (only applies while the core is running):
     bit 13: set = exception on core sleep instructions
     bit 14: future use
     bit 15: future use
+CCIL = (R/W) Core Current Interrupt Level
+    bits 0-7: current interrupt level being currently serviced
+        defaults to 0, masking all interrupts
+    bits 8-15: always read as zero
 CBK  = (R/W) Core Bank Select
     this register is mirrored in two different words
     they both hold the same value and writing to either will set the other
 CMS* = (R/W) Core module selection (contains a module ID)
 
-C+0x00 (0x300) [ CSTA, CID , CPRT, 0    ]
+C+0x00 (0x300) [ CSTA, CID , CPRT, CCIL ]
 C+0x04 (0x304) [ CCRL, ----- CUID ----- ]
 C+0x08 (0x308) [ -------- CER  -------- ]
 C+0x0c (0x30c) [ -------- CRI  -------- ]
@@ -526,6 +530,13 @@ An exception when triggered will:
  - Set CER to [0x0308, 0, 0, 0]
    this makes CER point at itself within the VCA
    you are expected to reload CER if you want to handle further exceptions
+
+//// Interrupts
+this feature is considered TODO and may be implemented in a future revision
+ - interrupts have a priority based on their level value
+ - lower levels are given higher priority
+ - zero is the highest priority
+ - level zero can not be preempted
 
 //// Constant Register Store (Module ID: 0x1001 core 1 CRS, 0x1002 core 2 CRS)
 CS** = (R/W) values used to reload all the C registers with
@@ -576,17 +587,20 @@ RSSH = (R/W) select scan heading, 0x0000 - 0x7fff (select scan heading), 0xffff 
 RHLS = (R  ) heading of last scan
 RNSR = (R  ) number of signatures returned
 RSDT = (R  ) distance to signature - unsigned 16b pixels
+RSCL = (R  ) signature classification
+    0 => no signature
+    1 => standard ship signature
 RSID = (R  ) signature ID
 
 //     Radar0 (default mapping)
 R+0x00 (0x3a0) [ MSTS, MMID, 0   , 0    ]
 R+0x04 (0x3a4) [ RSSH, 0   , RHLS, RNSR ]
-R+0x08 (0x3a8) [ RSDT, ----- RSID ----- ]
-R+0x0c (0x3ac) [ RSDT, ----- RSID ----- ]
-R+0x10 (0x3b0) [ RSDT, ----- RSID ----- ]
-R+0x14 (0x3b4) [ RSDT, ----- RSID ----- ]
-R+0x18 (0x3b8) [ RSDT, ----- RSID ----- ]
-R+0x1c (0x3bc) [ RSDT, ----- RSID ----- ]
+R+0x08 (0x3a8) [ RSDT, RSCL, -- RSID -- ]
+R+0x0c (0x3ac) [ RSDT, RSCL, -- RSID -- ]
+R+0x10 (0x3b0) [ RSDT, RSCL, -- RSID -- ]
+R+0x14 (0x3b4) [ RSDT, RSCL, -- RSID -- ]
+R+0x18 (0x3b8) [ RSDT, RSCL, -- RSID -- ]
+R+0x1c (0x3bc) [ RSDT, RSCL, -- RSID -- ]
 
 //// NAV Module (Module ID: 0x4050 - 0x4057)
  - up to 4 NAV modules can be active at once
@@ -594,7 +608,7 @@ R+0x1c (0x3bc) [ RSDT, ----- RSID ----- ]
 NAS* = (R  ) current absolute screen X,Y pixel position
 NTS* = (R/W) NAV Target absolute screen pixel X,Y
 NTGT = (R/W) Target Selector (0 - Fixed point; 1 - Beacon; 2 - Nearest Signature; N - Signature)
-NTGI = (R/W) Target ID (3 words)
+NTGI = (R/W) Target ID (2 words)
 NRD* = (R  ) NAV Target relative distance X,Y
 NRV* = (R  ) NAV Target relative velocity X,Y
 NAHT = (R  ) NAV Target absolute heading towards
@@ -606,7 +620,7 @@ NRHF = (R  ) NAV Target relative heading away
 N+0x00 (0x3c0/0x3e0) [ MSTS, MMID, 0   , 0    ]
 N+0x04 (0x3c4/0x3e4) [ NASx, NASy, 0   , 0    ]
 N+0x08 (0x3c8/0x3e8) [ NTSx, NTSy, M   , M    ]
-N+0x0c (0x3cc/0x3ec) [ NTGT, ----- NTGI ----- ]
+N+0x0c (0x3cc/0x3ec) [ NTGT, M   , -- NTGI -- ]
 N+0x10 (0x3d0/0x3f0) [ NRDx, NRDy, 0   , 0    ]
 N+0x14 (0x3d4/0x3f4) [ NRVx, NRVy, 0   , 0    ]
 N+0x18 (0x3d8/0x3f8) [ NAHT, 0   , NAHF, 0    ]
@@ -747,7 +761,6 @@ Planned Features:
   [ ] avoid things
   [ ] spine spine spine spine
   [ ] "attack"
-[ ] chat bot reply with (compressed) VM state
 [x] banked storage persistance
 
 planned visual elements:

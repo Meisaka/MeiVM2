@@ -2,10 +2,11 @@
 
 const SHARED_SIZE = 0x2000;
 const NUM_TRI = 8192; // how many we can render at most
-const TRIMEM_SIZE = 4 * NUM_TRI; // words
+const TRIMEM_SIZE = 6 * NUM_TRI; // words
 const TRIMEM_OFFSET = SHARED_SIZE * 2;
-const IDENTMEM_OFFSET = TRIMEM_OFFSET + TRIMEM_SIZE * 2;
-const MEM_BUFFER_SIZE = IDENTMEM_OFFSET + TRIMEM_SIZE * 2;
+const IDENTMEM_SIZE = 4 * NUM_TRI;
+const IDENTMEM_OFFSET = TRIMEM_OFFSET + TRIMEM_SIZE * 2; // after the triangles
+const MEM_BUFFER_SIZE = IDENTMEM_OFFSET + IDENTMEM_SIZE * 2; // end of all the stuff
 //const CONNECT_TO = 'ws://127.0.0.1:23192/'
 
 function hex(v:number) {
@@ -20,6 +21,7 @@ const vert_source = `#version 300 es
 precision highp float;
 in vec4 position;
 in uvec4 col;
+in uvec2 extra;
 out vec4 v_col;
 out vec4 v_tex;
 uniform vec4 u_xfm;
@@ -36,7 +38,7 @@ void main() {
 	vec2 inst_pos = vec2(col.xy);
 	float spin = float(col.z & 0x7fffu) * unspin;
 	vec2 rot = vec2(-sin(spin), cos(spin));
-	vec2 pix_pos = apply_tx(apply_tx(position.xy, u_xfm), vec4(rot.yx * vec2(1,-1), rot.xy)) + inst_pos;
+	vec2 pix_pos = apply_tx(apply_tx(position.xy * vec2(extra.xx), u_xfm), vec4(rot.yx * vec2(1,-1), rot.xy)) + inst_pos;
 	vec2 v_uv = (inst_pos.xy * u_screen.xy + vec2(-1,1) + u_screen.zw) * vec2(0.5,-0.5) + vec2(0.5, 0.5);
 	v_tex = vec4(v_uv, 0, 0);
 	gl_Position = vec4(pix_pos * u_screen.xy + vec2(-1,1) + u_screen.zw, 0, 1);
@@ -113,6 +115,7 @@ void main() {
 	float intensity = max(max(t_col.x, t_col.y), t_col.z);
 	color = vec4(t_col.xyz, intensity * 0.8);
 }`;
+
 interface ShipInfo {
 	id: number
 	x: number
@@ -121,6 +124,7 @@ interface ShipInfo {
 	c: number
 	d: number[][]
 	narrow?: number[]
+	ray?: number[]
 	ident?: boolean
 	div?: HTMLDivElement
 	core_status?: number
@@ -132,7 +136,6 @@ interface ShipInfo {
 	name?: string
 	name_tag?: string
 	req?: number
-}
 }
 
 interface FakeEvent {
@@ -172,11 +175,12 @@ class WaveSys {
 	canvas2: HTMLCanvasElement;
 	backing_memory = new Uint8Array(MEM_BUFFER_SIZE);
 	tri_memory = new Int16Array(this.backing_memory.buffer, TRIMEM_OFFSET, TRIMEM_SIZE);
-	ident_memory = new Int16Array(this.backing_memory.buffer, IDENTMEM_OFFSET, TRIMEM_SIZE);
+	ident_memory = new Int16Array(this.backing_memory.buffer, IDENTMEM_OFFSET, IDENTMEM_SIZE);
 	memory = new Uint16Array(this.backing_memory.buffer, 0, SHARED_SIZE + TRIMEM_SIZE);
 	test_delay = 0;
 	reconnect_delay = 0;
 	number_tri = 0;
+	number_roid = 0;
 	number_ident = 0;
 	ship_user_ids: ShipInfo[] = [];
 	get_ship_index(index: number, id: number): ShipInfo {
@@ -209,6 +213,7 @@ class WaveSys {
 	cursor_xw = [0, 0, 0, 0, 0, 0, 0, 0];
 	cursor_yw = [0, 0, 0, 0, 0, 0, 0, 0];
 	cursor_thing: HTMLDivElement;
+	roids: any[] = [];
 
 	u_screen_id: WebGLUniformLocation | null = null;
 	u_screen_ident_id: WebGLUniformLocation | null = null;
@@ -257,6 +262,7 @@ class WaveSys {
 		let ships_parse = false;
 		let start_of_ships = 0;
 		let nearest_ident = false;
+		let entity_index = 0;
 		let ship_info: ShipInfo | undefined;
 		uh: while(i < msg.length) {
 			let m = msg[i]; i++;
@@ -281,20 +287,18 @@ class WaveSys {
 					start_of_ships = i;
 				}
 				this.number_tri = 0;
+				this.number_roid = 0;
 				this.number_ident = 0;
 				break;
 			case 5: // simple ship update
 			case 6: { // ident ship update
-				meme[offset  ] = msg[i  ] | (msg[i+1] << 8);
-				meme[offset+1] = msg[i+2] | (msg[i+3] << 8);
-				meme[offset+2] = msg[i+4] | (msg[i+5] << 8);
-				meme[offset+3] = msg[i+6] | (msg[i+7] << 8);
 				let ship_id    = mview.getUint32(i+8,true);
 				ship_info = this.get_ship_index(this.number_tri, ship_id)
-				ship_info.x = meme[offset  ];
-				ship_info.y = meme[offset+1];
-				ship_info.r = meme[offset+2];
-				ship_info.c = meme[offset+3];
+				ship_info.x = msg[i  ] | (msg[i+1] << 8);
+				ship_info.y = msg[i+2] | (msg[i+3] << 8);
+				ship_info.r = msg[i+4] | (msg[i+5] << 8);
+				ship_info.c = msg[i+6] | (msg[i+7] << 8);
+				ship_info.ray = undefined
 				ship_info.d.length = 0
 				ship_info.ident = (m == 6)
 				if(this.ws && ship_info.ident && !ship_info.req) {
@@ -319,15 +323,8 @@ class WaveSys {
 					}
 				}
 				if((this.number_tri == -1) || (m == 6)) { // ident ship update
-					ident_meme[ident_offset  ] = meme[offset  ]
-					ident_meme[ident_offset+1] = meme[offset+1]
-					ident_meme[ident_offset+2] = 0;
-					ident_meme[ident_offset+3] = meme[offset+3]
-					this.number_ident++;
-					ident_offset += 4;
 				}
 				this.number_tri++;
-				offset += 4;
 				break;
 			}
 			case 7: {
@@ -411,6 +408,46 @@ class WaveSys {
 				i += 28
 				ship_info.narrow = [dest_x, dest_y, distance, cosine, cosine_norm, r_cosine_norm]
 			} break;
+			case 12: if(ship_info) {
+				let dest_x = mview.getFloat32(i, true);
+				let dest_y = mview.getFloat32(i+4, true);
+				let distance = mview.getFloat32(i+8, true);
+				let eid = mview.getFloat32(i+12, true);
+				let cosine = mview.getFloat32(i+16, true);
+				let cosine_norm = mview.getFloat32(i+20, true);
+				let r_cosine_norm = mview.getFloat32(i+24, true);
+				i += 28
+				ship_info.ray = [dest_x, dest_y, distance, cosine, cosine_norm, r_cosine_norm, eid]
+			} break;
+			case 11: {
+				let kind = msg[i];
+				i += 1;
+				let x = msg[i  ] | (msg[i+1] << 8);
+				let y = msg[i+2] | (msg[i+3] << 8);
+				let r = msg[i+4] | (msg[i+5] << 8);
+				let c = msg[i+6] | (msg[i+7] << 8);
+				i += 8;
+				let entity = this.roids[entity_index]
+				if(!entity) {
+					this.roids[entity_index] = entity = {
+						kind, x,y,r,c
+					}
+				} else {
+					entity = this.roids[entity_index];
+				}
+				this.number_roid += 1
+				entity.kind = kind
+				entity.x = x
+				entity.y = y
+				entity.r = r
+				entity.c = c || 0x7bef;
+				if(kind == 1) {
+					entity.s = msg[i]
+					entity.material = msg[i+1]
+					i += 2
+				}
+				entity_index += 1;
+			} break;
 			default:
 				parse_error += ` [${m} ${i-start_of_ships}/${msg.length-start_of_ships} ${this.number_tri}]`;
 				break uh;
@@ -456,7 +493,7 @@ class WaveSys {
 			let d_plot = ship.d;
 			for(let n = 0; n < d_plot.length && n < 10; n++) {
 				let item = d_plot[n];
-				if(debug_style == 0) { break }
+				if(debug_style == 0 || debug_style == 3) { break }
 				if(debug_style == 1 && item[4] < 0.75) { continue }
 				if(debug_style == 2 && n > 1) { break }
 				let dst_x = item[0] - ship.x
@@ -505,25 +542,78 @@ class WaveSys {
 					this.c2.stroke()
 				}
 			}
-			if(ship.narrow && debug_style > 0 && ship.narrow[4] + ship.narrow[5] > 1.9 ) {
+			if(debug_style > 0) {
+				let rot = ship.r * 1.917475984857e-4
+				let rot_x = Math.sin(rot), rot_y = -Math.cos(rot)
 				let item = ship.narrow
-				let dst_x = item[0] - ship.x
-				let dst_y = item[1] - ship.y
-				let wrap_h = 0
-				let wrap_w = 0
-				if(dst_x >= 976) { wrap_w = 1952 }
-				if(dst_x < -976) { wrap_w = -1952 }
-				if(dst_y >= 556) { wrap_h = 1112 }
-				if(dst_y < -556) { wrap_h = -1112 }
-				this.c2.strokeStyle = `#cc22ff21`
-				this.c2.beginPath()
-				this.c2.moveTo(ship.x - 16, ship.y - 16)
-				this.c2.lineTo(ship.x + dst_x - wrap_w - 16, ship.y + dst_y - wrap_h - 16)
-				if(wrap_w != 0 || wrap_h != 0) {
-					this.c2.moveTo(ship.x + wrap_w - 16, ship.y + wrap_h - 16)
-					this.c2.lineTo(ship.x + dst_x - 16, ship.y + dst_y - 16)
+				if(false) {
+					if(item) {
+						let dst_x = item[0] - ship.x
+						let dst_y = item[1] - ship.y
+						let wrap_h = 0
+						let wrap_w = 0
+						if(dst_x >= 976) { wrap_w = 1952 }
+						if(dst_x < -976) { wrap_w = -1952 }
+						if(dst_y >= 556) { wrap_h = 1112 }
+						if(dst_y < -556) { wrap_h = -1112 }
+						if(item[4] + item[5] > 1.9) {
+							this.c2.strokeStyle = `#cc22ff81`
+						} else {
+							this.c2.strokeStyle = `#6622ff21`
+						}
+						this.c2.beginPath()
+						this.c2.moveTo(ship.x - 16, ship.y - 16)
+						this.c2.lineTo(ship.x + dst_x - wrap_w - 16, ship.y + dst_y - wrap_h - 16)
+						if(wrap_w != 0 || wrap_h != 0) {
+							//this.c2.moveTo(ship.x + wrap_w - 16, ship.y + wrap_h - 16)
+							//this.c2.lineTo(ship.x + dst_x - 16, ship.y + dst_y - 16)
+						}
+						this.c2.stroke()
+					} else {
+						this.c2.strokeStyle = `#3322ff81`
+						this.c2.beginPath()
+						this.c2.moveTo(ship.x - 16, ship.y - 16)
+						this.c2.lineTo(ship.x - 16 + rot_x * 100, ship.y - 16 + rot_y * 100)
+						this.c2.stroke()
+					}
 				}
-				this.c2.stroke()
+				item = ship.ray
+				if(item && item[2] < 100) {
+					let dst_x = item[0] - ship.x
+					let dst_y = item[1] - ship.y
+					let wrap_h = 0
+					let wrap_w = 0
+					if(dst_x >= 976) { wrap_w = 1952 }
+					if(dst_x < -976) { wrap_w = -1952 }
+					if(dst_y >= 556) { wrap_h = 1112 }
+					if(dst_y < -556) { wrap_h = -1112 }
+					this.c2.strokeStyle = `#ffcc1181`
+					this.c2.beginPath()
+					this.c2.moveTo(ship.x - 16, ship.y - 16)
+					//this.c2.lineTo(ship.x + dst_x - wrap_w - 16, ship.y + dst_y - wrap_h - 16)
+					this.c2.lineTo(ship.x - 16 + rot_x * item[2], ship.y - 16 + rot_y * item[2])
+					if(wrap_w != 0 || wrap_h != 0) {
+						//this.c2.moveTo(ship.x + wrap_w - 16, ship.y + wrap_h - 16)
+						//this.c2.lineTo(ship.x + dst_x - 16, ship.y + dst_y - 16)
+					}
+					this.c2.stroke()
+
+					this.c2.strokeStyle = `#fff`
+					this.c2.beginPath()
+					let rel_x = item[4] * item[2] * rot_x
+					let rel_y = item[4] * item[2] * rot_y
+					let side_x = item[3] * item[2] * -rot_y
+					let side_y = item[3] * item[2] * rot_x
+					this.c2.moveTo(ship.x + rel_x - 16, ship.y + rel_y - 16)
+					this.c2.lineTo(ship.x + rel_x + side_x - 16, ship.y + rel_y + side_y - 16)
+					this.c2.stroke()
+				} else {
+					this.c2.strokeStyle = `#7f000081`
+					this.c2.beginPath()
+					this.c2.moveTo(ship.x - 16, ship.y - 16)
+					this.c2.lineTo(ship.x - 16 + rot_x * 100, ship.y - 16 + rot_y * 100)
+					this.c2.stroke()
+				}
 			}
 			if(ship.req) {
 				this.c2.strokeStyle = `#fff`
@@ -563,13 +653,54 @@ class WaveSys {
 				this.near_id = 0;
 			}
 		}
+		// start of ships
+		offset = SHARED_SIZE;
+		if(this.number_tri < this.ship_user_ids.length) {
+			this.ship_user_ids.length = this.number_tri
+		}
+		if(this.number_roid < this.roids.length) {
+			this.roids.length = this.number_roid
+		}
+		for(let i = 0; i < this.ship_user_ids.length; i++) {
+			let ship = this.ship_user_ids[i];
+			meme[offset  ] = ship.x
+			meme[offset+1] = ship.y
+			meme[offset+2] = ship.r
+			meme[offset+3] = ship.c
+			meme[offset+4] = 1
+			meme[offset+5] = 0
+			offset += 6
+			if(ship.ident) {
+				this.number_ident++;
+				ident_meme[ident_offset  ] = ship.x
+				ident_meme[ident_offset+1] = ship.y
+				ident_meme[ident_offset+2] = 0;
+				ident_meme[ident_offset+3] = ship.c
+				ident_offset += 4;
+			}
+		}
+		let roid_offset = SHARED_SIZE + 6 * this.number_tri;
+
+		// drawing the roids
+		for(let i = 0; i < this.roids.length; i++) {
+			let roid = this.roids[i];
+			if(roid_offset >= meme_limit) break;
+			meme[roid_offset  ] = roid.x // x
+			meme[roid_offset+1] = roid.y // y
+			meme[roid_offset+2] = roid.r // rotation
+			meme[roid_offset+3] = roid.c // colour
+			meme[roid_offset+4] = roid.s
+			meme[roid_offset+5] = 0
+			roid_offset += 6
+		}
+
 		// TODO nearest_ident could be, not the near_ship
 		if(this.near_ship > -1 && this.near_timeout > 0 && !nearest_ident) {
-			offset = SHARED_SIZE + this.near_ship * 4;
-			ident_meme[ident_offset  ] = meme[offset  ]
-			ident_meme[ident_offset+1] = meme[offset+1]
+			let ship = this.ship_user_ids[this.near_ship]
+			ident_meme[ident_offset  ] = ship.x
+			ident_meme[ident_offset+1] = ship.y
 			ident_meme[ident_offset+2] = 0;
-			ident_meme[ident_offset+3] = meme[offset+3]
+			ident_meme[ident_offset+3] = ship.c
 			this.number_ident++;
 			ident_offset += 4;
 		}
@@ -582,12 +713,18 @@ class WaveSys {
 			ident_offset += 4;
 		}
 		const ctx = this.ctx;
-		ctx.texSubImage2D(ctx.TEXTURE_2D, 0, 0, 0, 256, 32, ctx.RGB, ctx.UNSIGNED_SHORT_5_6_5, meme);
+		ctx.texSubImage2D(ctx.TEXTURE_2D, 0, 0, 0, 256, 32,
+			ctx.RGB, ctx.UNSIGNED_SHORT_5_6_5, meme);
 		ctx.bindBuffer(ctx.ARRAY_BUFFER, this.instance_buffer);
-		ctx.bufferSubData(ctx.ARRAY_BUFFER, 0, this.backing_memory, TRIMEM_OFFSET, 8*this.number_tri);
+		ctx.bufferSubData(ctx.ARRAY_BUFFER, 0, this.backing_memory,
+			TRIMEM_OFFSET, 12*(this.number_tri + this.number_roid));
 		ctx.bindBuffer(ctx.ARRAY_BUFFER, this.instance_ident_buffer);
-		ctx.bufferSubData(ctx.ARRAY_BUFFER, 0, this.backing_memory, IDENTMEM_OFFSET, 8*this.number_ident);
+		ctx.bufferSubData(ctx.ARRAY_BUFFER, 0, this.backing_memory,
+			IDENTMEM_OFFSET, 8*this.number_ident);
 		this.gl_frame();
+	}
+	onKey(ev: KeyboardEvent) {
+	}
 	}
 	gl_frame() {
 		for(let n = 1; n < this.cursor_xw.length; n++) {
@@ -604,8 +741,14 @@ class WaveSys {
 		// foreground triangles
 		if(this.number_tri > 0) {
 			ctx.bindBuffer(ctx.ARRAY_BUFFER, this.instance_buffer);
-			ctx.vertexAttribIPointer(1, 4, ctx.UNSIGNED_SHORT, 4*2, 0);
+			ctx.vertexAttribIPointer(1, 4, ctx.UNSIGNED_SHORT, 6*2, 0);
+			ctx.vertexAttribIPointer(2, 2, ctx.UNSIGNED_SHORT, 6*2, 4*2);
 			ctx.drawElementsInstanced(ctx.TRIANGLES, 3, ctx.UNSIGNED_INT, 0, this.number_tri);
+			if(this.number_roid > 0) {
+				ctx.vertexAttribIPointer(1, 4, ctx.UNSIGNED_SHORT, 6*2, 6*2*this.number_tri);
+				ctx.vertexAttribIPointer(2, 2, ctx.UNSIGNED_SHORT, 6*2, 6*2*this.number_tri + 2*4);
+				ctx.drawElementsInstanced(ctx.TRIANGLES, 6, ctx.UNSIGNED_INT, 15 * 4, this.number_roid);
+			}
 			if(this.number_ident > 0) {
 				ctx.useProgram(this.prog_ident);
 				ctx.bindBuffer(ctx.ARRAY_BUFFER, this.instance_ident_buffer);
@@ -748,6 +891,7 @@ class WaveSys {
 		document.addEventListener('contextmenu', (ev) => { ev.preventDefault(); });
 		document.addEventListener('mouseup', this.onUp.bind(this));
 		document.addEventListener('mouseout', this.onLeave.bind(this));
+		document.addEventListener('keydown', this.onKey.bind(this));
 		const ctx = this.ctx = context;
 		{
 			let r = ctx.createRenderbuffer() || (()=>{throw Error('createRenderBuffer');})();
@@ -779,6 +923,7 @@ class WaveSys {
 		ctx.uniform4f(this.u_xfm_ident_id, 1, 0, 0, 1);
 		ctx.enableVertexAttribArray(0);
 		ctx.enableVertexAttribArray(1);
+		ctx.enableVertexAttribArray(2);
 		{
 			let buf = ctx.createBuffer() || (()=>{throw Error('eek! buffer');})();
 			this.vertex_buffer = buf;
@@ -799,6 +944,11 @@ class WaveSys {
 				/* 08 */ -30, 25,0,1,
 				/* 09 */  30,-25,1,0,
 				/* 10 */  30, 25,1,1,
+				// the roid shape
+				/* 11 */  0,-1,0,0,
+				/* 12 */  1, 0,0,1,
+				/* 13 */  0, 1,1,0,
+				/* 14 */ -1, 0,1,1,
 			]);
 			ctx.bufferData(ctx.ARRAY_BUFFER, vertex_data, ctx.STATIC_DRAW);
 			ctx.vertexAttribPointer(0, 4, ctx.FLOAT, false, 4*4, 0);
@@ -808,9 +958,11 @@ class WaveSys {
 			this.vertex_buffer = buf;
 			ctx.bindBuffer(ctx.ELEMENT_ARRAY_BUFFER, buf);
 			let vertex_data = new Uint32Array([
-				/* tri */ 0,2,1, /* box */ 3,4,5, 5,4,6,
-				/* ident */
+				/* 0 = tri */ 0,2,1, /* 3 = box */ 3,4,5, 5,4,6,
+				/* 9 = ident */
 				7,8,9, 9,8,10,
+				/* 15 = roid */
+				11,14,12, 12,14,13,
 			]);
 			ctx.bufferData(ctx.ELEMENT_ARRAY_BUFFER, vertex_data, ctx.STATIC_DRAW);
 		}
@@ -827,15 +979,17 @@ class WaveSys {
 			this.instance_buffer = buf;
 			ctx.bindBuffer(ctx.ARRAY_BUFFER, buf);
 			ctx.bufferData(ctx.ARRAY_BUFFER, TRIMEM_SIZE * 2, ctx.DYNAMIC_DRAW);
-			ctx.vertexAttribIPointer(1, 4, ctx.UNSIGNED_SHORT, 4*2, 0);
+			ctx.vertexAttribIPointer(1, 4, ctx.UNSIGNED_SHORT, 6*2, 0);
+			ctx.vertexAttribIPointer(2, 2, ctx.UNSIGNED_SHORT, 6*2, 4);
 		}
 		{
 			let buf = ctx.createBuffer() || (()=>{throw Error('eek! buffer');})();
 			this.instance_ident_buffer = buf;
 			ctx.bindBuffer(ctx.ARRAY_BUFFER, buf);
-			ctx.bufferData(ctx.ARRAY_BUFFER, TRIMEM_SIZE * 2, ctx.DYNAMIC_DRAW);
+			ctx.bufferData(ctx.ARRAY_BUFFER, IDENTMEM_SIZE * 2, ctx.DYNAMIC_DRAW);
 		}
 		ctx.vertexAttribDivisor(1, 1);
+		ctx.vertexAttribDivisor(2, 1);
 	}
 };
 let sys: WaveSys;
